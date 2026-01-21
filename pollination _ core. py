@@ -1,0 +1,931 @@
+"""
+🌱 MODEL POLLINATION CORE - Optimized for Production
+Ultra-efficient cross-model attention synthesis and knowledge transfer
+"""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from typing import Dict, List, Optional, Tuple, Union
+import numpy as np
+from dataclasses import dataclass
+from collections import OrderedDict
+import logging
+from pathlib import Path
+import pickle
+import hashlib
+from functools import lru_cache
+import asyncio
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+import gc
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Try to import optional dependencies
+try:
+    from transformers import AutoModel, AutoTokenizer, AutoConfig
+    from accelerate import init_empty_weights, infer_auto_device_map, load_checkpoint_and_dispatch
+    TRANSFORMERS_AVAILABLE = True
+except ImportError:
+    logger.warning("Transformers not available, some features disabled")
+    TRANSFORMERS_AVAILABLE = False
+
+try:
+    import flash_attn
+    FLASH_ATTN_AVAILABLE = True
+except ImportError:
+    FLASH_ATTN_AVAILABLE = False
+    logger.info("Flash Attention not available, using standard attention")
+
+# ============================================================================
+# DATA STRUCTURES
+# ============================================================================
+
+@dataclass
+class ModelConfig:
+    """Optimized model configuration"""
+    name: str
+    model_type: str
+    hidden_size: int
+    num_heads: int
+    num_layers: int
+    max_length: int = 2048
+    dtype: torch.dtype = torch.float16
+    device: str = "cuda"
+    use_flash_attn: bool = True
+    quantized: bool = False
+    adapter_path: Optional[str] = None
+    memory_efficient: bool = True
+
+@dataclass
+class PollinationBatch:
+    """Batch container for optimized processing"""
+    input_ids: torch.Tensor
+    attention_mask: torch.Tensor
+    model_indices: torch.Tensor  # Which model processes which samples
+    embeddings: Optional[torch.Tensor] = None
+    cache_key: Optional[str] = None
+    
+    def to(self, device: str) -> 'PollinationBatch':
+        """Move batch to device"""
+        self.input_ids = self.input_ids.to(device)
+        self.attention_mask = self.attention_mask.to(device)
+        if self.embeddings is not None:
+            self.embeddings = self.embeddings.to(device)
+        return self
+
+# ============================================================================
+# OPTIMIZED ATTENTION MECHANISMS
+# ============================================================================
+
+class OptimizedMultiHeadAttention(nn.Module):
+    """Optimized multi-head attention with Flash Attention support"""
+    
+    def __init__(self, embed_dim: int, num_heads: int, dropout: float = 0.1):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        assert self.head_dim * num_heads == embed_dim, "embed_dim must be divisible by num_heads"
+        
+        # Use fused linear layers for QKV
+        self.qkv_proj = nn.Linear(embed_dim, 3 * embed_dim, bias=False)
+        self.out_proj = nn.Linear(embed_dim, embed_dim, bias=False)
+        self.dropout = dropout
+        self.scale = self.head_dim ** -0.5
+        
+        # Cache for attention patterns
+        self.register_buffer('attn_cache', torch.zeros(1, 1, 1, 1))
+        
+    def forward(
+        self,
+        x: torch.Tensor,
+        key_padding_mask: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+        use_cache: bool = False
+    ) -> torch.Tensor:
+        """
+        Optimized forward pass with optional Flash Attention
+        """
+        batch_size, seq_len, _ = x.shape
+        
+        # Fused QKV projection
+        qkv = self.qkv_proj(x)
+        qkv = qkv.reshape(batch_size, seq_len, 3, self.num_heads, self.head_dim)
+        qkv = qkv.permute(2, 0, 3, 1, 4)  # [3, batch, heads, seq, head_dim]
+        query, key, value = qkv[0], qkv[1], qkv[2]
+        
+        # Use Flash Attention if available and conditions met
+        if FLASH_ATTN_AVAILABLE and self.training:
+            with torch.backends.cuda.sdp_kernel(enable_flash=True):
+                output = F.scaled_dot_product_attention(
+                    query, key, value,
+                    attn_mask=attn_mask,
+                    dropout_p=self.dropout if self.training else 0.0,
+                    is_causal=False
+                )
+        else:
+            # Standard attention with optimization
+            attn = torch.matmul(query, key.transpose(-2, -1)) * self.scale
+            
+            if attn_mask is not None:
+                attn = attn + attn_mask
+            
+            if key_padding_mask is not None:
+                attn = attn.masked_fill(
+                    key_padding_mask.unsqueeze(1).unsqueeze(2),
+                    float('-inf')
+                )
+            
+            attn = F.softmax(attn, dim=-1)
+            attn = F.dropout(attn, p=self.dropout, training=self.training)
+            
+            if use_cache:
+                self.attn_cache = attn.detach()
+            
+            output = torch.matmul(attn, value)
+        
+        # Output projection
+        output = output.transpose(1, 2).contiguous()
+        output = output.reshape(batch_size, seq_len, self.embed_dim)
+        output = self.out_proj(output)
+        
+        return output
+
+
+class CrossModelAttention(nn.Module):
+    """Ultra-efficient cross-model attention synthesis"""
+    
+    def __init__(self, embed_dim: int, num_models: int, num_heads: int = 8):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.num_models = num_models
+        
+        # Model-specific projections
+        self.model_projections = nn.ModuleList([
+            nn.Linear(embed_dim, embed_dim, bias=False)
+            for _ in range(num_models)
+        ])
+        
+        # Attention mechanism
+        self.attention = OptimizedMultiHeadAttention(embed_dim, num_heads)
+        
+        # Model similarity matrix (learned)
+        self.similarity_matrix = nn.Parameter(
+            torch.eye(num_models, dtype=torch.float32)
+        )
+        
+        # Layer norm and dropout
+        self.layer_norm = nn.LayerNorm(embed_dim)
+        self.dropout = nn.Dropout(0.1)
+        
+    def forward(
+        self,
+        model_embeddings: List[torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """
+        Fuse embeddings from multiple models with cross-attention
+        """
+        batch_size = model_embeddings[0].shape[0]
+        
+        # Project all embeddings to shared space
+        projected = []
+        for i, emb in enumerate(model_embeddings):
+            proj_emb = self.model_projections[i](emb)
+            projected.append(proj_emb)
+        
+        # Stack and apply similarity weighting
+        stacked = torch.stack(projected, dim=1)  # [batch, num_models, seq_len, dim]
+        
+        # Apply model similarity matrix
+        similarity = F.softmax(self.similarity_matrix, dim=-1)
+        weighted = torch.einsum('bmse,mn->bnse', stacked, similarity)
+        
+        # Reshape for attention
+        weighted = weighted.reshape(batch_size, -1, self.embed_dim)
+        
+        # Cross-attention fusion
+        fused = self.attention(weighted, attention_mask)
+        
+        # Residual and normalize
+        fused = self.dropout(fused)
+        fused = self.layer_norm(fused + weighted)
+        
+        return fused
+
+
+# ============================================================================
+# MEMORY-EFFICIENT MODEL LOADING
+# ============================================================================
+
+class LazyModelLoader:
+    """Lazy loading and caching of models with memory optimization"""
+    
+    def __init__(self, cache_dir: str = "./model_cache"):
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(exist_ok=True)
+        
+        self.loaded_models = OrderedDict()
+        self.max_models_in_memory = 3  # LRU cache size
+        
+        # Model configurations
+        self.model_registry = {
+            'llama': {
+                'hidden_size': 4096,
+                'num_heads': 32,
+                'num_layers': 32
+            },
+            'mistral': {
+                'hidden_size': 4096,
+                'num_heads': 32,
+                'num_layers': 32
+            },
+            'gemma': {
+                'hidden_size': 3072,
+                'num_heads': 16,
+                'num_layers': 28
+            }
+        }
+    
+    def get_model_hash(self, model_name: str, config: Dict) -> str:
+        """Generate deterministic hash for model cache"""
+        config_str = f"{model_name}_{config.get('hidden_size', 0)}_{config.get('num_heads', 0)}"
+        return hashlib.md5(config_str.encode()).hexdigest()
+    
+    @lru_cache(maxsize=10)
+    def load_model(self, model_name: str, config: ModelConfig) -> nn.Module:
+        """
+        Load model with caching and memory optimization
+        """
+        cache_key = self.get_model_hash(model_name, config.__dict__)
+        cache_path = self.cache_dir / f"{cache_key}.pkl"
+        
+        # Check cache first
+        if cache_path.exists():
+            logger.info(f"Loading {model_name} from cache: {cache_path}")
+            with open(cache_path, 'rb') as f:
+                model = pickle.load(f)
+            return model
+        
+        # Load from transformers with memory optimization
+        if TRANSFORMERS_AVAILABLE:
+            model = AutoModel.from_pretrained(
+                model_name,
+                torch_dtype=config.dtype,
+                device_map="auto" if config.device == "cuda" else None,
+                low_cpu_mem_usage=True,
+                offload_folder="./offload" if config.memory_efficient else None
+            )
+            
+            # Cache the model
+            with open(cache_path, 'wb') as f:
+                pickle.dump(model, f)
+            
+            return model
+        
+        # Fallback: Create placeholder model
+        logger.warning(f"Creating placeholder for {model_name}")
+        return self.create_placeholder_model(config)
+    
+    def create_placeholder_model(self, config: ModelConfig) -> nn.Module:
+        """Create lightweight placeholder model for testing"""
+        class PlaceholderModel(nn.Module):
+            def __init__(self, config):
+                super().__init__()
+                self.embed_dim = config.hidden_size
+                self.layers = nn.ModuleList([
+                    nn.Linear(config.hidden_size, config.hidden_size)
+                    for _ in range(min(4, config.num_layers))
+                ])
+            
+            def forward(self, input_ids, attention_mask=None):
+                # Simple feedforward
+                x = torch.randn(
+                    input_ids.shape[0],
+                    input_ids.shape[1],
+                    self.embed_dim,
+                    device=input_ids.device
+                )
+                for layer in self.layers:
+                    x = layer(x)
+                return {"last_hidden_state": x}
+        
+        return PlaceholderModel(config)
+    
+    def cleanup(self):
+        """Clean up memory and cache"""
+        # Clear LRU models
+        while len(self.loaded_models) > self.max_models_in_memory:
+            _, model = self.loaded_models.popitem(last=False)
+            del model
+        
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+# ============================================================================
+# OPTIMIZED UNIFIED EMBEDDER
+# ============================================================================
+
+class OptimizedUnifiedEmbedder(nn.Module):
+    """
+    Ultra-efficient unified embedding space for cross-model pollination
+    Features: Gradient checkpointing, mixed precision, caching
+    """
+    
+    def __init__(
+        self,
+        model_dims: Dict[str, int],
+        unified_dim: int = 4096,
+        use_gradient_checkpointing: bool = True,
+        use_amp: bool = True
+    ):
+        super().__init__()
+        self.unified_dim = unified_dim
+        self.use_amp = use_amp
+        
+        # Projection layers for each model type
+        self.projections = nn.ModuleDict()
+        for model_type, dim in model_dims.items():
+            self.projections[model_type] = nn.Sequential(
+                nn.Linear(dim, unified_dim * 2),
+                nn.GELU(),
+                nn.Linear(unified_dim * 2, unified_dim),
+                nn.LayerNorm(unified_dim)
+            )
+        
+        # Fusion transformer
+        self.fusion_transformer = nn.TransformerEncoder(
+            nn.TransformerEncoderLayer(
+                d_model=unified_dim,
+                nhead=8,
+                dim_feedforward=unified_dim * 4,
+                dropout=0.1,
+                batch_first=True,
+                activation='gelu'
+            ),
+            num_layers=4
+        )
+        
+        # Enable gradient checkpointing if requested
+        if use_gradient_checkpointing:
+            self.fusion_transformer = torch.utils.checkpoint.checkpoint_sequential(
+                list(self.fusion_transformer.layers),
+                2,
+                self.fusion_transformer
+            )
+        
+        # Cache for frequent embeddings
+        self.embedding_cache = {}
+        self.cache_hits = 0
+        self.cache_misses = 0
+        
+    def get_cache_key(self, embeddings: torch.Tensor, model_type: str) -> str:
+        """Generate cache key from embeddings"""
+        if embeddings.numel() > 10000:  # Don't cache very large tensors
+            return None
+        
+        # Use mean and std for quick hashing
+        mean = embeddings.mean().item()
+        std = embeddings.std().item()
+        return f"{model_type}_{mean:.6f}_{std:.6f}"
+    
+    def forward(
+        self,
+        embeddings: torch.Tensor,
+        model_type: str,
+        use_cache: bool = True
+    ) -> torch.Tensor:
+        """
+        Project embeddings to unified space with optional caching
+        """
+        if use_cache:
+            cache_key = self.get_cache_key(embeddings, model_type)
+            if cache_key and cache_key in self.embedding_cache:
+                self.cache_hits += 1
+                return self.embedding_cache[cache_key]
+            self.cache_misses += 1
+        
+        # Project to unified space
+        with torch.cuda.amp.autocast(enabled=self.use_amp):
+            projected = self.projections[model_type](embeddings)
+            
+            # Apply fusion transformer
+            if projected.dim() == 2:
+                projected = projected.unsqueeze(1)
+            
+            fused = self.fusion_transformer(projected)
+            
+            if fused.dim() == 3 and fused.shape[1] == 1:
+                fused = fused.squeeze(1)
+        
+        # Cache result
+        if use_cache and cache_key:
+            self.embedding_cache[cache_key] = fused.detach()
+            
+            # Limit cache size
+            if len(self.embedding_cache) > 1000:
+                self.embedding_cache.pop(next(iter(self.embedding_cache)))
+        
+        return fused
+    
+    def get_cache_stats(self) -> Dict[str, float]:
+        """Get cache statistics"""
+        total = self.cache_hits + self.cache_misses
+        hit_rate = self.cache_hits / total if total > 0 else 0
+        return {
+            "hits": self.cache_hits,
+            "misses": self.cache_misses,
+            "hit_rate": hit_rate,
+            "cache_size": len(self.embedding_cache)
+        }
+
+
+# ============================================================================
+# MAIN MODEL POLLINATOR - OPTIMIZED
+# ============================================================================
+
+class OptimizedModelPollinator(nn.Module):
+    """
+    Production-optimized model pollinator with:
+    - Memory-efficient model loading
+    - Async processing
+    - Gradient checkpointing
+    - Mixed precision
+    - Caching
+    """
+    
+    def __init__(
+        self,
+        model_configs: List[ModelConfig],
+        unified_dim: int = 4096,
+        enable_async: bool = True,
+        use_amp: bool = True,
+        cache_dir: str = "./pollination_cache"
+    ):
+        super().__init__()
+        self.model_configs = {cfg.name: cfg for cfg in model_configs}
+        self.enable_async = enable_async
+        self.use_amp = use_amp
+        
+        # Initialize components
+        self.model_loader = LazyModelLoader(cache_dir)
+        
+        # Unified embedder
+        model_dims = {cfg.model_type: cfg.hidden_size for cfg in model_configs}
+        self.unified_embedder = OptimizedUnifiedEmbedder(
+            model_dims,
+            unified_dim,
+            use_gradient_checkpointing=True,
+            use_amp=use_amp
+        )
+        
+        # Cross-model attention
+        self.cross_attention = CrossModelAttention(
+            embed_dim=unified_dim,
+            num_models=len(model_configs)
+        )
+        
+        # Async executor for parallel processing
+        self.executor = ThreadPoolExecutor(max_workers=4) if enable_async else None
+        
+        # Statistics
+        self.stats = {
+            "total_queries": 0,
+            "avg_latency": 0.0,
+            "memory_usage": 0.0
+        }
+        
+        # Move to device
+        self.device = torch.device(model_configs[0].device if model_configs else "cpu")
+        self.to(self.device)
+        
+        logger.info(f"Initialized OptimizedModelPollinator on {self.device}")
+        logger.info(f"Models: {list(self.model_configs.keys())}")
+    
+    def prepare_batch(
+        self,
+        texts: List[str],
+        tokenizers: Dict[str, any],
+        max_length: int = 512
+    ) -> PollinationBatch:
+        """
+        Prepare batch for processing with efficient tokenization
+        """
+        # Distribute texts to models based on content
+        model_assignments = self._assign_models_to_texts(texts)
+        
+        # Tokenize in parallel if async enabled
+        if self.enable_async and len(texts) > 10:
+            batches = self._parallel_tokenize(texts, tokenizers, model_assignments, max_length)
+        else:
+            batches = self._sequential_tokenize(texts, tokenizers, model_assignments, max_length)
+        
+        # Combine batches
+        return self._combine_batches(batches)
+    
+    def _assign_models_to_texts(self, texts: List[str]) -> List[int]:
+        """Assign each text to optimal model based on content"""
+        # Simple heuristic: length-based assignment
+        # In production, use a classifier or embedding similarity
+        assignments = []
+        model_names = list(self.model_configs.keys())
+        
+        for text in texts:
+            # Simple length-based routing
+            if len(text) < 100:
+                assignments.append(0)  # Short texts to first model
+            elif "code" in text.lower():
+                assignments.append(1)  # Code to second model
+            else:
+                assignments.append(2 % len(model_names))  # Round-robin
+        
+        return assignments
+    
+    def _parallel_tokenize(self, texts, tokenizers, assignments, max_length):
+        """Tokenize texts in parallel"""
+        import concurrent.futures
+        
+        batches = []
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            futures = []
+            for i, text in enumerate(texts):
+                model_idx = assignments[i]
+                model_name = list(self.model_configs.keys())[model_idx]
+                tokenizer = tokenizers.get(model_name)
+                
+                if tokenizer:
+                    future = executor.submit(
+                        self._tokenize_single,
+                        text, tokenizer, max_length, model_idx
+                    )
+                    futures.append(future)
+            
+            for future in concurrent.futures.as_completed(futures):
+                batches.append(future.result())
+        
+        return batches
+    
+    def _sequential_tokenize(self, texts, tokenizers, assignments, max_length):
+        """Tokenize texts sequentially"""
+        batches = []
+        for i, text in enumerate(texts):
+            model_idx = assignments[i]
+            model_name = list(self.model_configs.keys())[model_idx]
+            tokenizer = tokenizers.get(model_name)
+            
+            if tokenizer:
+                batch = self._tokenize_single(text, tokenizer, max_length, model_idx)
+                batches.append(batch)
+        
+        return batches
+    
+    def _tokenize_single(self, text, tokenizer, max_length, model_idx):
+        """Tokenize a single text"""
+        encoded = tokenizer(
+            text,
+            max_length=max_length,
+            padding='max_length',
+            truncation=True,
+            return_tensors='pt'
+        )
+        return PollinationBatch(
+            input_ids=encoded['input_ids'],
+            attention_mask=encoded['attention_mask'],
+            model_indices=torch.tensor([model_idx])
+        )
+    
+    def _combine_batches(self, batches: List[PollinationBatch]) -> PollinationBatch:
+        """Combine individual batches into one"""
+        if not batches:
+            raise ValueError("No batches to combine")
+        
+        input_ids = torch.cat([b.input_ids for b in batches], dim=0)
+        attention_mask = torch.cat([b.attention_mask for b in batches], dim=0)
+        model_indices = torch.cat([b.model_indices for b in batches], dim=0)
+        
+        return PollinationBatch(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            model_indices=model_indices
+        )
+    
+    async def process_async(
+        self,
+        batch: PollinationBatch,
+        return_embeddings: bool = False
+    ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
+        """
+        Async processing pipeline
+        """
+        import time
+        start_time = time.time()
+        
+        # Move batch to device
+        batch = batch.to(self.device)
+        
+        # Get unique models needed for this batch
+        unique_models = batch.model_indices.unique().tolist()
+        
+        # Process each model's subset in parallel
+        model_results = await asyncio.gather(*[
+            self._process_model_subset(batch, model_idx)
+            for model_idx in unique_models
+        ])
+        
+        # Combine results
+        combined_embeddings = self._combine_model_results(
+            model_results, batch.model_indices
+        )
+        
+        # Apply cross-model attention
+        with torch.cuda.amp.autocast(enabled=self.use_amp):
+            fused_embeddings = self.cross_attention(
+                combined_embeddings,
+                attention_mask=batch.attention_mask
+            )
+        
+        # Update statistics
+        latency = time.time() - start_time
+        self._update_stats(latency, fused_embeddings)
+        
+        if return_embeddings:
+            return {
+                "fused_embeddings": fused_embeddings,
+                "model_embeddings": combined_embeddings,
+                "stats": self.stats.copy()
+            }
+        
+        return fused_embeddings
+    
+    async def _process_model_subset(
+        self,
+        batch: PollinationBatch,
+        model_idx: int
+    ) -> torch.Tensor:
+        """
+        Process subset of batch with specific model
+        """
+        # Get model config
+        model_names = list(self.model_configs.keys())
+        model_name = model_names[model_idx]
+        config = self.model_configs[model_name]
+        
+        # Get indices for this model
+        mask = batch.model_indices == model_idx
+        if not mask.any():
+            return torch.zeros(0, batch.input_ids.shape[1], config.hidden_size)
+        
+        # Extract subset
+        subset_ids = batch.input_ids[mask]
+        subset_mask = batch.attention_mask[mask]
+        
+        # Load model (cached)
+        model = self.model_loader.load_model(model_name, config)
+        model = model.to(self.device)
+        model.eval()
+        
+        # Get embeddings
+        with torch.no_grad(), torch.cuda.amp.autocast(enabled=self.use_amp):
+            outputs = model(
+                input_ids=subset_ids,
+                attention_mask=subset_mask
+            )
+            embeddings = outputs.last_hidden_state if hasattr(outputs, 'last_hidden_state') else outputs[0]
+        
+        return embeddings
+    
+    def _combine_model_results(
+        self,
+        model_results: List[torch.Tensor],
+        model_indices: torch.Tensor
+    ) -> List[torch.Tensor]:
+        """
+        Combine embeddings from different models
+        """
+        # Reconstruct full batch in original order
+        batch_size = len(model_indices)
+        seq_len = model_results[0].shape[1] if model_results else 0
+        hidden_dim = self.unified_embedder.unified_dim
+        
+        # Initialize output tensor
+        full_embeddings = torch.zeros(
+            batch_size, seq_len, hidden_dim,
+            device=self.device
+        )
+        
+        # Fill in embeddings
+        current_idx = 0
+        for i, embeddings in enumerate(model_results):
+            if len(embeddings) > 0:
+                # Find positions for this model
+                positions = torch.where(model_indices == i)[0]
+                for j, pos in enumerate(positions):
+                    if j < len(embeddings):
+                        full_embeddings[pos] = embeddings[j]
+        
+        # Convert to list for cross-attention
+        return [full_embeddings]
+    
+    def _update_stats(self, latency: float, embeddings: torch.Tensor):
+        """Update performance statistics"""
+        self.stats["total_queries"] += embeddings.shape[0]
+        self.stats["avg_latency"] = (
+            self.stats["avg_latency"] * 0.9 + latency * 0.1
+        )
+        
+        # Memory usage
+        if torch.cuda.is_available():
+            self.stats["memory_usage"] = torch.cuda.memory_allocated() / 1e9
+    
+    def optimize_for_inference(self):
+        """Optimize model for inference"""
+        self.eval()
+        
+        # Fuse operations where possible
+        if hasattr(torch, 'compile'):
+            try:
+                self.cross_attention = torch.compile(
+                    self.cross_attention,
+                    mode="max-autotune"
+                )
+                logger.info("Cross-attention compiled with torch.compile")
+            except:
+                pass
+        
+        # Enable inference optimizations
+        torch.backends.cudnn.benchmark = True
+        
+        # Set to inference mode
+        for module in self.modules():
+            if hasattr(module, 'eval'):
+                module.eval()
+        
+        logger.info("Model optimized for inference")
+    
+    def save_checkpoint(self, path: str):
+        """Save model checkpoint"""
+        checkpoint = {
+            'model_state_dict': self.state_dict(),
+            'model_configs': self.model_configs,
+            'stats': self.stats,
+            'optimizer_state_dict': None,  # Add if training
+            'epoch': 0
+        }
+        
+        torch.save(checkpoint, path)
+        logger.info(f"Checkpoint saved to {path}")
+    
+    @classmethod
+    def load_checkpoint(cls, path: str, device: str = None):
+        """Load model from checkpoint"""
+        checkpoint = torch.load(path, map_location='cpu')
+        
+        # Recreate pollinator
+        model_configs = list(checkpoint['model_configs'].values())
+        pollinator = cls(model_configs)
+        
+        # Load state dict
+        pollinator.load_state_dict(checkpoint['model_state_dict'])
+        
+        # Move to device
+        if device:
+            pollinator = pollinator.to(device)
+        
+        logger.info(f"Checkpoint loaded from {path}")
+        return pollinator
+
+
+# ============================================================================
+# QUANTIZATION UTILITIES
+# ============================================================================
+
+class ModelQuantizer:
+    """Quantize models for efficient deployment"""
+    
+    @staticmethod
+    def quantize_model(
+        model: nn.Module,
+        dtype: torch.dtype = torch.qint8,
+        per_channel: bool = True
+    ) -> nn.Module:
+        """
+        Quantize model for efficient inference
+        """
+        try:
+            # Dynamic quantization for LSTM/GRU
+            if any(isinstance(m, (nn.LSTM, nn.GRU)) for m in model.modules()):
+                model = torch.quantization.quantize_dynamic(
+                    model,
+                    {nn.Linear, nn.LSTM, nn.GRU},
+                    dtype=torch.qint8
+                )
+            
+            # Static quantization for CNN/Linear
+            else:
+                model.qconfig = torch.quantization.get_default_qconfig('fbgemm')
+                model = torch.quantization.prepare(model)
+                model = torch.quantization.convert(model)
+            
+            logger.info(f"Model quantized to {dtype}")
+            return model
+            
+        except Exception as e:
+            logger.warning(f"Quantization failed: {e}")
+            return model
+
+
+# ============================================================================
+# FACTORY FUNCTION
+# ============================================================================
+
+def create_optimized_pollinator(
+    model_names: List[str] = None,
+    device: str = None,
+    use_amp: bool = True,
+    quantized: bool = False
+) -> OptimizedModelPollinator:
+    """
+    Factory function to create optimized pollinator
+    """
+    if model_names is None:
+        model_names = ["llama-7b", "mistral-7b", "gemma-7b"]
+    
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    # Create model configurations
+    configs = []
+    for name in model_names:
+        config = ModelConfig(
+            name=name,
+            model_type=name.split('-')[0],
+            hidden_size=4096 if '7b' in name else 5120,
+            num_heads=32,
+            num_layers=32,
+            device=device,
+            quantized=quantized
+        )
+        configs.append(config)
+    
+    # Create pollinator
+    pollinator = OptimizedModelPollinator(
+        model_configs=configs,
+        unified_dim=4096,
+        enable_async=True,
+        use_amp=use_amp
+    )
+    
+    # Quantize if requested
+    if quantized:
+        pollinator = ModelQuantizer.quantize_model(pollinator)
+    
+    return pollinator
+
+
+# ============================================================================
+# EXAMPLE USAGE
+# ============================================================================
+
+if __name__ == "__main__":
+    # Example usage
+    import time
+    
+    # Create pollinator
+    pollinator = create_optimized_pollinator()
+    
+    # Optimize for inference
+    pollinator.optimize_for_inference()
+    
+    # Example batch
+    texts = [
+        "The quick brown fox jumps over the lazy dog.",
+        "Artificial intelligence is transforming the world.",
+        "Python programming language is versatile and powerful."
+    ]
+    
+    # Mock tokenizers (in production, load real tokenizers)
+    tokenizers = {
+        "llama-7b": None,
+        "mistral-7b": None,
+        "gemma-7b": None
+    }
+    
+    # Prepare batch
+    batch = pollinator.prepare_batch(texts, tokenizers)
+    
+    # Process
+    start_time = time.time()
+    result = asyncio.run(pollinator.process_async(batch, return_embeddings=True))
+    latency = time.time() - start_time
+    
+    print(f"Processed {len(texts)} texts in {latency:.3f}s")
+    print(f"Result shape: {result['fused_embeddings'].shape}")
+    print(f"Cache stats: {pollinator.unified_embedder.get_cache_stats()}")
+    
+    # Save checkpoint
+    pollinator.save_checkpoint("pollinator_checkpoint.pt")
